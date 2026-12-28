@@ -28,6 +28,7 @@ Will it work there? Checks right now, without waiting:
   whynot cron -- ./backup.sh       in cron
   whynot ci -- ./test.sh           on a clean CI machine, like GitHub Actions
   whynot ssh -- ./deploy-check.sh  over ssh, without a terminal
+  whynot sudo -- ./check.sh        simulate sudo variables as your account
 
 It worked here and failed there. Record both, then ask:
   whynot record -- ./backup.sh     run a command and remember how it was run
@@ -45,13 +46,13 @@ Just compare two setups, running nothing:
 
 Use -c for shell code:             whynot cron -c 'source .env && ./run'
 
-explain, cron, ci and ssh run your command many times (often 20 to 50). They
+explain, cron, ci, ssh and sudo run your command many times (often 20 to 50). They
 ask first. Do not use them on something like a deploy.
 
 'whynot help COMMAND' shows more about one command.
 
 Options for record:   -o FILE      save the recording to FILE
-Options for explain, cron, ci and ssh:
+Options for explain, cron, ci, ssh and sudo:
   --yes                do not ask before running
   --list               only list the differences, run nothing
   --json               print the answer as JSON
@@ -95,7 +96,7 @@ func run(args []string) int {
 		return cmdRecord(rest)
 	case "explain":
 		return cmdExplain(rest)
-	case "cron", "ci", "ssh":
+	case "cron", "ci", "ssh", "sudo":
 		return cmdPlace(name, rest)
 	case "env":
 		return cmdEnv(rest)
@@ -187,6 +188,13 @@ account, but with only the startup files that ssh loads, and no terminal.
 .bashrc and .zshrc are mostly not among them. On systems where bash does load
 .bashrc, such as Debian and Ubuntu, whynot says what su would not have.
 It does not connect anywhere. Runs the command many times, and asks first.
+` + runOptions + placeExit,
+	"sudo": `whynot sudo [options] -- COMMAND
+whynot sudo [options] -c 'SHELL CODE'
+
+Imitates sudo variables without calling sudo. Local rules can differ.
+Runs the command many times as your account and asks first. It cannot test
+root permissions. Only use commands that do not elevate privileges.
 ` + runOptions + placeExit,
 	"record": `whynot record [-o FILE] -- COMMAND
 whynot record [-o FILE] -c 'SHELL CODE'

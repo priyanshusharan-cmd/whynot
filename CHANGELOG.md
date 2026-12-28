@@ -9,6 +9,7 @@ a minor version may change how commands behave.
 - `whynot` now records, compares, and tests stack (`-s`), address-space (`-v`),
   file-size (`-f`), process (`-u`), and core-file (`-c`) resource limits
   (by @vimalsamdramathanvs).
+- `whynot sudo` checks how a command handles simulated sudo variables without changing accounts.
 
 ### Changed
 - `whynot explain` says which recording is missing or shows the latest pass and

@@ -406,6 +406,8 @@ func envFix(f Factor, place, value, lost string, fixed Context) string {
 			return "add this line at the top of your crontab:\n       SHELL=" + clean(value, 300)
 		}
 		return inScript("BusyBox cron, as on Alpine, takes no variables in a crontab")
+	case "sudo":
+		return "check whether sudo filters " + f.Name + " with env_reset or overrides it. Review env_keep and secure_path with the administrator."
 	case "ssh":
 		return "add this line near the top of the script, since ssh does not load all of .bashrc or .zshrc:\n       " + export + note
 	case "github", "clean-ci":
@@ -490,6 +492,10 @@ func crontabValue(v string) (line string, ok bool) {
 }
 
 func (p printer) report(r Report, recordedExit int, recordedErr string) {
+	if r.BadPlace == "sudo" && r.works(recordedExit) {
+		p.f("The command passed in the simulated sudo environment (%s).\n", runs(r.Runs))
+		return
+	}
 	switch r.Status {
 	case "found":
 		lost := lostProgram(r.Failure.Output, r.Fixed)

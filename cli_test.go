@@ -182,7 +182,7 @@ func TestCompletionsParse(t *testing.T) {
 
 func TestFishOffersEveryOption(t *testing.T) {
 	for _, w := range []string{
-		`from cron ci ssh record" -s c -x -d "`, `from record env" -s o -r -d "`, `from summary" -l setup -r -d "`,
+		`from cron ci ssh sudo record" -s c -x -d "`, `from record env" -s o -r -d "`, `from summary" -l setup -r -d "`,
 		`from summary" -l exit -x -d "`, `from help" -f -a "` + commandWords + `"`,
 	} {
 		if !strings.Contains(completions["fish"], w) {
