@@ -2,13 +2,15 @@ package main
 
 import (
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 )
 
 func TestSudoPlace(t *testing.T) {
 	const path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-	c := Context{Cwd: "/work", TTY: [3]bool{true, true, true}, Umask: 0077, Env: map[string]string{"HOME": "/home/me", "PATH": "/tools", "PROJECT": "private", "TERM": "xterm", "SUDO_COMMAND": "private"}}
+	c := Context{Cwd: "/work", TTY: [3]bool{true, true, true}, Umask: 0077,
+		Env: map[string]string{"HOME": "/home/me", "PATH": "/tools", "PROJECT": "private", "TERM": "xterm", "SUDO_COMMAND": "private"}}
 	for _, tt := range []struct{ os, id, home, path, note string }{
 		{"linux", "debian", "/root", path, "Debian"},
 		{"linux", "fedora", "/root", path + ":/var/lib/snapd/snap/bin", "Fedora"},
@@ -16,7 +18,10 @@ func TestSudoPlace(t *testing.T) {
 		{"linux", "other", "/home/me", "/tools", "unknown"},
 	} {
 		n, notes := sudoContext(c, system{goos: tt.os, ids: []string{tt.id}})
-		if n.Cwd != c.Cwd || n.TTY != c.TTY || n.Umask != c.Umask || n.Env["HOME"] != tt.home || n.Env["PATH"] != tt.path || n.Env["PROJECT"] != "" || n.Env["TERM"] != "xterm" || n.Env["USER"] != "root" || n.Env["LOGNAME"] != "root" || !strings.Contains(strings.Join(notes, " "), tt.note) {
+		if n.Cwd != c.Cwd || n.TTY != c.TTY || n.Umask != c.Umask ||
+			n.Env["HOME"] != tt.home || n.Env["PATH"] != tt.path || n.Env["PROJECT"] != "" || n.Env["TERM"] != "xterm" ||
+			n.Env["USER"] != "root" || n.Env["LOGNAME"] != "root" ||
+			!strings.Contains(strings.Join(notes, " "), tt.note) {
 			t.Errorf("%s: %+v %v", tt.id, n, notes)
 		}
 		for _, k := range []string{"SUDO_COMMAND", "SUDO_USER", "SUDO_UID", "SUDO_GID"} {
@@ -47,6 +52,15 @@ func TestSudoCLI(t *testing.T) {
 		return
 	}
 	if code != 0 || !strings.Contains(out, "simulated") || strings.Contains(out, "there too") {
+		t.Fatal(out)
+	}
+	out, code = b.whynot(side{}, "sudo", "--yes", "--", "/nonexistent/sudo", "true")
+	if code == 0 || !strings.Contains(out, "without sudo") {
+		t.Fatal(out)
+	}
+	// Check the real effective user, even when USER is set to root.
+	out, code = b.whynot(side{}, "sudo", "--yes", "-c", `test "$(/usr/bin/id -u)" = `+strconv.Itoa(os.Geteuid()))
+	if code != 0 || !strings.Contains(out, "simulated") {
 		t.Fatal(out)
 	}
 	out, code = b.whynot(side{env: []string{"PROJECT=demo"}}, "sudo", "--yes", "--", "/bin/sh", "-c", `test "$PROJECT" = demo`)
