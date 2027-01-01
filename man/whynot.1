@@ -32,6 +32,7 @@
 .Cm summary
 .Op Fl -setup Ar saved
 .Op Fl -exit Ar n
+.Op Fl -clue-file Ar file
 .Ar output
 .Nm
 .Cm list
@@ -96,6 +97,11 @@ when the commands differ.
 Print this setup, with secrets hidden, or save it.
 .It Cm diff
 Compare a saved setup with this shell, or two with each other.
+Both
+.Cm diff
+and
+.Fl -list
+show when the host name, operating system or processor differs.
 Runs nothing.
 .It Cm summary
 Write a Markdown report about a command that just failed here, from a file with
@@ -106,7 +112,24 @@ If
 or
 .Xr nohup 1
 cannot find a program, the clue names it.
-The GitHub Action uses it.
+It also adds clues for Python ASCII locale errors and
+.Ql setlocale
+warnings, without letting a warning hide a more specific clue.
+For
+.Ql Exec format error
+or
+.Ql bad CPU type in executable ,
+the program may be damaged or built for another processor or operating system.
+Use
+.Ql file ./tool
+to see what the program was built for.
+It also adds a clue when a shared library is missing, or when the program needs
+a newer glibc than this Linux has.
+Another clue says when Docker cannot be reached, or this account may not use it.
+Others say when a program needs a screen, or
+.Ev TERM
+is not set.
+The GitHub Action uses this report.
 .It Cm list
 Show recordings, newest first.
 .It Cm clean
@@ -139,6 +162,12 @@ Only list the differences.
 Runs nothing.
 .It Fl -json
 Print JSON.
+For
+.Cm cron
+without
+.Fl c ,
+.Dv setup_notes
+includes a warning if the command contains a % and cron treats it as a line break.
 .It Fl -input Ar text
 Type this when the command asks a question.
 Can be given more than once.
@@ -152,6 +181,12 @@ also compare this setup with one saved by
 For
 .Cm summary :
 the exit code to report.
+.It Fl -clue-file Ar file
+For
+.Cm summary :
+also write the clue to
+.Ar file .
+The file is empty if there is no clue.
 .It Fl -timeout Ar time
 Stop each run after this long, for example
 .Li 30s .
@@ -192,6 +227,13 @@ No clear answer.
 .Pp
 .Cm record
 exits with the command's own code.
+For an executable script whose interpreter cannot be started, recording and
+replay report 127 if the interpreter is missing, or 126 if its path runs
+through a regular file or a symbolic link loop.
+In replay this is the command's
+.Dv exit_code
+in
+.Fl -json .
 .Sh EXAMPLES
 Will this work in cron?
 .Pp

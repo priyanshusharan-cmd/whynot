@@ -1,14 +1,268 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
+	"fmt"
+	"io"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
+
+type shellFuzzProcess struct {
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	out    *bufio.Reader
+	stderr *synchronizedBuffer
+	mu     sync.Mutex
+}
+
+type synchronizedBuffer struct {
+	mu sync.Mutex
+	bytes.Buffer
+}
+
+func (b *synchronizedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.Buffer.Write(p)
+}
+
+func (b *synchronizedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.Buffer.String()
+}
+
+func startShellFuzzProcess(path string) (*shellFuzzProcess, error) {
+	cmd := exec.Command(path, "-s")
+	stderr := new(synchronizedBuffer)
+	cmd.Stderr = stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return &shellFuzzProcess{cmd: cmd, stdin: stdin, out: bufio.NewReader(stdout), stderr: stderr}, nil
+}
+
+func (s *shellFuzzProcess) roundTrip(script string, values []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	writeDone := make(chan error, 1)
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(s.stdin, "(\n"+script+"\n)\nprintf '__whynot_fuzz_end__\\000';\n")
+		writeDone <- err
+	}()
+	go func() {
+		readDone <- s.readResponse(values)
+	}()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	var writeErr, readErr error
+	for writeDone != nil || readDone != nil {
+		select {
+		case writeErr = <-writeDone:
+			writeDone = nil
+			if writeErr != nil {
+				_ = s.cmd.Process.Kill()
+			}
+		case readErr = <-readDone:
+			readDone = nil
+			if readErr != nil {
+				_ = s.cmd.Process.Kill()
+			}
+		case <-timer.C:
+			if err := s.cmd.Process.Kill(); err != nil {
+				return fmt.Errorf("shell response timed out (kill shell: %v)", err)
+			}
+			return fmt.Errorf("shell response timed out")
+		}
+	}
+	if readErr != nil {
+		if output := strings.TrimSpace(s.stderr.String()); output != "" {
+			return fmt.Errorf("%w (shell stderr: %s)", readErr, output)
+		}
+		return readErr
+	}
+	return writeErr
+}
+
+func (s *shellFuzzProcess) readResponse(values []string) error {
+	var mismatch string
+	// Check the marker only after the expected values; it is valid data too.
+	for i := 0; i <= len(values); i++ {
+		got, err := s.out.ReadBytes(0)
+		if err != nil {
+			return err
+		}
+		got = got[:len(got)-1]
+		if i == len(values) {
+			if string(got) != "__whynot_fuzz_end__" {
+				return fmt.Errorf("missing end marker: got %q", got)
+			}
+		} else if string(got) != values[i] && mismatch == "" {
+			mismatch = fmt.Sprintf("value %d: got %q, want %q", i, got, values[i])
+		}
+	}
+	if mismatch != "" {
+		return fmt.Errorf("%s", mismatch)
+	}
+	return nil
+}
+
+func (s *shellFuzzProcess) close() error {
+	closeErr := s.stdin.Close()
+	waitErr := s.cmd.Wait()
+	if closeErr != nil {
+		return closeErr
+	}
+	return waitErr
+}
+
+func TestShellFuzzRoundTripLargeBatch(t *testing.T) {
+	path, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh is unavailable")
+	}
+	process, err := startShellFuzzProcess(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := process.close(); err != nil {
+			t.Errorf("close sh fuzz shell: %v", err)
+		}
+	})
+	values := []string{"__whynot_fuzz_end__"}
+	var script strings.Builder
+	script.WriteString("printf '%s\\000' ")
+	script.WriteString(shellQuote(values[0]))
+	script.WriteString(";\n")
+	for range 64 {
+		value := strings.Repeat("x", longestCopy)
+		values = append(values, value)
+		script.WriteString("printf '%s\\000' ")
+		script.WriteString(shellQuote(value))
+		script.WriteString(";\n")
+	}
+	if err := process.roundTrip(script.String(), values); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// FuzzShellValue batches NUL-separated values through each available shell.
+// It starts with TestShellValue's cases and skips intentional placeholders.
+func FuzzShellValue(f *testing.F) {
+	f.Add([]byte(strings.Join([]string{"plain", "", "a b", "it's", "one\ntwo", "tab\tand \\n 50%\n'x'", "\n", "ends\n\n", "caf\xe9", "\x1b[31mred", "a\u202eb\u00a0", "日本\n語", "$(x) `y` $z\n!", "-\xe30", "+\x01", "=RR", "__whynot_fuzz_end__", strings.Repeat("x", 3000)}, "\x00")))
+	const maxBatchValues = 8
+	shells := make(map[string]*shellFuzzProcess)
+	for _, sh := range []string{"sh", "bash", "zsh"} {
+		path, err := exec.LookPath(sh)
+		if err != nil {
+			continue
+		}
+		process, err := startShellFuzzProcess(path)
+		if err != nil {
+			f.Fatalf("start %s for fuzzing: %v", sh, err)
+		}
+		shells[sh] = process
+	}
+	defer func() {
+		for sh, process := range shells {
+			if err := process.close(); err != nil {
+				f.Errorf("close %s fuzz shell: %v", sh, err)
+			}
+		}
+	}()
+	lastBatch := make(map[string][]byte)
+	f.Fuzz(func(t *testing.T, batch []byte) {
+		if len(batch) > maxBatchValues*longestCopy {
+			batch = batch[:maxBatchValues*longestCopy]
+		}
+		values := strings.Split(string(batch), "\x00")
+		valid := values[:0]
+		for _, v := range values {
+			if len(valid) == maxBatchValues {
+				break
+			}
+			if len(v) > longestCopy {
+				continue
+			}
+			valid = append(valid, v)
+		}
+		for _, sh := range []string{"sh", "bash", "zsh"} {
+			process, ok := shells[sh]
+			if !ok {
+				continue
+			}
+			var script strings.Builder
+			var want []string
+			for _, v := range valid {
+				text, note := shellValue(v)
+				if text == missing || note == tooLong || len(text) > longestCopy || (note == needsBash && sh == "sh") {
+					continue
+				}
+				if !printable(text) {
+					t.Errorf("%q: %q can change a terminal", v, text)
+				}
+				script.WriteString("export V=")
+				script.WriteString(text)
+				script.WriteString("; printf '%s\\000' \"$V\";\n")
+				want = append(want, v)
+			}
+			if script.Len() == 0 {
+				continue
+			}
+			if err := process.roundTrip(script.String(), want); err != nil {
+				t.Fatalf("%s: batch round-trip failed for input %q (previous input %q): %v", sh, batch, lastBatch[sh], err)
+			}
+			lastBatch[sh] = append(lastBatch[sh][:0], batch...)
+		}
+	})
+}
+
+// FuzzCrontabValue starts with the values that normal tests cover. cron does
+// not need to be running: a quoted line is read by removing matching outer
+// quotes, while an unquoted line keeps all of its characters.
+func FuzzCrontabValue(f *testing.F) {
+	for _, v := range []string{"a b", "50%", "it's \"ok\"", "a # b", `a\`, "", "  x", `"a" b`, "'a'", "x ", "a\nb", "\tx", `"it's"`} {
+		f.Add(v)
+	}
+	f.Fuzz(func(t *testing.T, v string) {
+		if strings.IndexByte(v, 0) >= 0 {
+			return
+		}
+		line, ok := crontabValue(v)
+		if !ok {
+			return
+		}
+		if strings.ContainsAny(line, "\r\n") {
+			t.Errorf("%q: line %q has a line break", v, line)
+		}
+		read := line
+		if len(read) >= 2 && ((read[0] == '"' && read[len(read)-1] == '"') || (read[0] == '\'' && read[len(read)-1] == '\'')) {
+			read = read[1 : len(read)-1]
+		}
+		if read != v {
+			t.Errorf("%q: line %q reads back %q", v, line, read)
+		}
+	})
+}
 
 // What a person copies has to hold the same value.
 func TestShellValue(t *testing.T) {
-	for _, v := range []string{"plain", "", "a b", "it's", "one\ntwo", "tab\tand \\n 50%\n'x'", "\n", "ends\n\n", "caf\xe9", "\x1b[31mred", "a\u202eb\u00a0", "日本\n語", "$(x) `y` $z\n!"} {
+	for _, v := range []string{"plain", "", "a b", "it's", "one\ntwo", "tab\tand \\n 50%\n'x'", "\n", "ends\n\n", "caf\xe9", "\x1b[31mred", "a\u202eb\u00a0", "日本\n語", "$(x) `y` $z\n!", "-\xe30", "+\x01", "=RR"} {
 		text, note := shellValue(v)
 		if !printable(text) {
 			t.Errorf("%q: %q can change a terminal", v, text)
@@ -234,5 +488,108 @@ func TestDumbTerminalHasNoEscapeCodes(t *testing.T) {
 	}
 	if !strings.Contains(out, "\033[") {
 		t.Errorf("TERM=xterm: expected ANSI escape codes in TTY output:\n%q", out)
+	}
+}
+
+func TestLocaleClues(t *testing.T) {
+	for _, tc := range []struct{ output, want string }{
+		{"UnicodeEncodeError: 'ascii' codec can't encode character '\\u2713' in position 0: ordinal not in range(128)", "LANG=C.UTF-8"},
+		{"Traceback (most recent call last):\n  File \"a.py\", line 1\nUnicodeEncodeError: 'ascii' codec can't encode characters in position 0-3", "LANG=en_US.UTF-8"},
+		{"UnicodeEncodeError: 'utf-8' codec can't encode surrogates", ""},
+		{"UnicodeEncodeError: 'latin-1' codec can't encode character", ""},
+		{"something else went wrong", ""},
+	} {
+		got := localeErrorClue(tc.output)
+		if (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
+			t.Errorf("localeErrorClue(%q) = %q, want %q", tc.output, got, tc.want)
+		}
+	}
+
+	for _, tc := range []struct{ output, want string }{
+		{"bash: warning: setlocale: LC_ALL: cannot change locale (en_US.UTF-8)", "LC_ALL=C.UTF-8"},
+		{"bash: warning: setlocale: LC_ALL: cannot change locale (en_US.UTF-8): No such file or directory", "LC_ALL=en_US.UTF-8"},
+		{"-bash: warning: setlocale: LC_ALL: cannot change locale (en_GB.UTF-8)", "unset LC_ALL"},
+		{"sh: warning: setlocale: LC_CTYPE: cannot change locale (UTF-8): No such file or directory", "changing `LANG` alone"},
+		{"bash: warning: setlocale: LANG: cannot change locale (en_US.UTF-8)", "not installed on this machine"},
+		{"warning: something else", ""},
+		{"setlocale(LC_ALL, \"\")", ""},
+	} {
+		got := localeWarningClue(tc.output)
+		if (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
+			t.Errorf("localeWarningClue(%q) = %q, want %q", tc.output, got, tc.want)
+		}
+	}
+
+	empty := t.TempDir()
+	ctx := Context{Cwd: empty, Env: map[string]string{"PATH": empty}}
+	const warning = "bash: warning: setlocale: LC_ALL: cannot change locale (en_US.UTF-8)\n"
+	const asciiErr = "UnicodeEncodeError: 'ascii' codec can't encode character '\\u2713' in position 0: ordinal not in range(128)\n"
+
+	for _, tc := range []struct {
+		name        string
+		report      Report
+		recordedErr string
+		recExit     int
+		want        string
+		notWant     string
+	}{
+		{
+			name:        "bad-passes keeps node clue over setlocale warning",
+			report:      Report{Status: "bad-passes", Failed: ctx},
+			recordedErr: warning + "bash: node: command not found\n",
+			recExit:     127,
+			want:        "A clue, not proven: `node` is not installed there",
+			notWant:     "not installed on this machine",
+		},
+		{
+			name:    "same keeps node clue over setlocale warning",
+			report:  Report{Status: "same", Failed: ctx, Failure: Result{Code: 127, Output: warning + "bash: node: command not found\n"}},
+			recExit: 127,
+			want:    "A clue, not proven: `node` is not installed there",
+			notWant: "not installed on this machine",
+		},
+		{
+			name:    "same keeps UnicodeEncodeError clue over setlocale warning",
+			report:  Report{Status: "same", Failed: ctx, Failure: Result{Code: 1, Output: warning + asciiErr}},
+			recExit: 1,
+			want:    "Python cannot write non-ASCII text",
+			notWant: "not installed on this machine",
+		},
+		{
+			name:        "bad-passes shows setlocale warning when it is the only clue",
+			report:      Report{Status: "bad-passes", Failed: ctx},
+			recordedErr: warning,
+			recExit:     1,
+			want:        "A clue, not proven: the requested locale is not installed on this machine",
+		},
+		{
+			name:    "good-fails shows setlocale warning when it is the only clue",
+			report:  Report{Status: "good-fails", Failed: ctx, Failure: Result{Code: 1, Output: warning}},
+			recExit: 1,
+			want:    "A clue, not proven: the requested locale is not installed on this machine",
+		},
+	} {
+		var buf bytes.Buffer
+		(printer{w: &buf}).report(tc.report, tc.recExit, tc.recordedErr)
+		got := buf.String()
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("%s: missing %q in:\n%s", tc.name, tc.want, got)
+		}
+		if tc.notWant != "" && strings.Contains(got, tc.notWant) {
+			t.Errorf("%s: unexpected %q in:\n%s", tc.name, tc.notWant, got)
+		}
+	}
+}
+
+func TestLocaleWarningDoesNotHideRecordedClue(t *testing.T) {
+	t.Parallel()
+	b := newBox(t)
+	b.write("job", "#!/bin/sh\n[ -f ready ] && exit 0\necho 'bash: warning: setlocale: LC_ALL: cannot change locale (en_US.UTF-8)' >&2\necho 'bash: faketool: command not found' >&2\nexit 127\n")
+	b.whynot(side{env: []string{"MODE=ci"}}, "record", "--", "./job")
+	b.write("ready", "")
+	b.whynot(side{}, "record", "--", "./job")
+	out, code := b.whynot(side{}, "explain", "--yes")
+	if code != 3 || !strings.Contains(out, "A clue, not proven: `faketool`") {
+		t.Errorf("exit %d\n%s", code, out)
 	}
 }

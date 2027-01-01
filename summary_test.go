@@ -6,6 +6,32 @@ import (
 	"testing"
 )
 
+func TestSummaryClueFile(t *testing.T) {
+	t.Parallel()
+	b := newBox(t)
+	for _, log := range []string{"nosuchtool: command not found\r\nextra=bad\n", "something went wrong\n"} {
+		b.write("log.txt", log)
+		want, _ := b.whynot(side{}, "summary", "--exit", "127", "log.txt")
+		out, code := b.whynot(side{}, "summary", "--exit", "127", "--clue-file", "clue", "log.txt")
+		if code != 0 || out != want {
+			t.Fatalf("exit %d, report changed:\n%s", code, out)
+		}
+		data, err := os.ReadFile(b.dir + "/clue")
+		if err != nil {
+			t.Fatal(err)
+		}
+		clue := string(data)
+		if strings.Contains(log, "nosuchtool") {
+			if !strings.Contains(clue, "`nosuchtool`") || strings.ContainsAny(clue, "\r\n") ||
+				!strings.Contains(out, "**A clue, not proven:** "+clue+"\n") {
+				t.Errorf("unexpected clue %q", clue)
+			}
+		} else if clue != "" {
+			t.Errorf("previous clue was not cleared: %q", clue)
+		}
+	}
+}
+
 func TestSummaryOutputCannotEscape(t *testing.T) {
 	t.Parallel()
 	b := newBox(t)
@@ -100,12 +126,27 @@ func TestSummaryClue(t *testing.T) {
 		{127, "<img>nosuchtool: not found", "`nosuchtool`"}, // never more than a plain name
 		{1, "user 42: not found", ""},                       // not a missing program
 		{127, "ls: command not found", ""},                  // it is installed
+		{1, "UnicodeEncodeError: 'ascii' codec can't encode character '\\u2713' in position 0: ordinal not in range(128)", "LANG=C.UTF-8"},
+		{1, "bash: warning: setlocale: LC_ALL: cannot change locale (en_US.UTF-8)", "LC_ALL=C.UTF-8"},
+		{1, "bash: warning: setlocale: LC_ALL: cannot change locale (en_US.UTF-8)\nUnicodeEncodeError: 'ascii' codec can't encode character '\\u2713' in position 0: ordinal not in range(128)", "Python"},
+		{1, "job.sh: line 1: APP_REGION: unbound variable", "`APP_REGION` is not set here"},
+		{1, "job.sh: 1: APP_REGION: parameter not set", "`APP_REGION` is not set here"},
+		{1, "job.sh: 1: APP_REGION: parameter not set or null", "`APP_REGION` is not set here"},
+		{1, "bash: line 1: APP_REGION: parameter null or not set", "`APP_REGION` is not set here"},
+		{1, "sh: APP_REGION: parameter not set or null", "`APP_REGION` is not set here"},
+		{1, "KeyError: 'APP_REGION'", ""}, // a dictionary, not the environment
 		{1, "something else went wrong", ""},
 	} {
 		got := summaryClue(tc.code, tc.output, c)
 		if (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) || strings.Contains(got, "<") {
 			t.Errorf("%q: got %q, want %q", tc.output, got, tc.want)
 		}
+	}
+	// A setlocale warning must not hide a missing-program clue.
+	empty := t.TempDir()
+	got := summaryClue(127, "bash: warning: setlocale: LC_ALL: cannot change locale (en_US.UTF-8)\nbash: node: command not found", Context{Env: map[string]string{"PATH": empty}, Cwd: empty})
+	if !strings.Contains(got, "`node` was not found") || strings.Contains(got, "not installed on this machine") {
+		t.Errorf("setlocale warning hid node clue: %q", got)
 	}
 }
 
@@ -136,5 +177,22 @@ func TestSummarySetup(t *testing.T) {
 	out, code = b.whynot(side{}, "summary", "--setup", "bad.json", "log.txt")
 	if code != 0 || !strings.Contains(out, "Could not read the setup file") || strings.Contains(out, "<script>") {
 		t.Errorf("exit %d\n%s", code, out)
+	}
+}
+
+// A variable that this environment has with a value gets no "not set" clue: the
+// message is then about another shell or about the script itself.
+func TestSummaryClueUnsetOnlyWhenMissing(t *testing.T) {
+	set := Context{Env: map[string]string{"PATH": "/usr/bin:/bin", "APP_REGION": "eu-west-1"}, Cwd: "/"}
+	if got := summaryClue(1, "job.sh: line 1: APP_REGION: unbound variable", set); got != "" {
+		t.Errorf("a variable that is set got a clue: %q", got)
+	}
+	empty := Context{Env: map[string]string{"PATH": "/usr/bin:/bin", "APP_REGION": ""}, Cwd: "/"}
+	got := summaryClue(1, "job.sh: line 1: APP_REGION: unbound variable", empty)
+	if !strings.Contains(got, "`APP_REGION` is not set here") {
+		t.Errorf("an empty variable must get the clue: %q", got)
+	}
+	if strings.Contains(got, "eu-west-1") {
+		t.Errorf("a value reached the clue: %q", got)
 	}
 }
