@@ -64,7 +64,7 @@ func TestSudoCLI(t *testing.T) {
 		t.Fatal(out)
 	}
 	out, code = b.whynot(side{env: []string{"PROJECT=demo"}}, "sudo", "--yes", "--", "/bin/sh", "-c", `test "$PROJECT" = demo`)
-	if code == 0 || !strings.Contains(out, "PROJECT") || !strings.Contains(out, "env_keep") {
+	if code == 0 || !strings.Contains(out, "PROJECT") || !strings.Contains(out, "sudo --preserve-env=PROJECT") {
 		t.Fatal(out)
 	}
 }
